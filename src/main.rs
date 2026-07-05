@@ -1,6 +1,6 @@
 // The binary is a thin wrapper over the htop_win library crate — modules are
 // declared once in lib.rs so each source file compiles a single time.
-use htop_win::{app, config, data, input, installer, system, terminal, ui};
+use htop_win::{app, config, data, input, system, terminal, ui};
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,9 +36,6 @@ struct Args {
     version: bool,
     benchmark: Option<u64>,
     inefficient: bool,
-    install: bool,
-    update: bool,
-    force: bool,
     gpu_debug: bool,
     cpu_debug: bool,
 }
@@ -123,15 +120,6 @@ fn parse_args() -> Result<Args, lexopt::Error> {
             Long("inefficient") => {
                 args.inefficient = true;
             }
-            Long("install") => {
-                args.install = true;
-            }
-            Long("update") => {
-                args.update = true;
-            }
-            Long("force") | Short('f') => {
-                args.force = true;
-            }
             Long("gpu-debug") => {
                 args.gpu_debug = true;
             }
@@ -165,9 +153,6 @@ fn print_help() {
     println!(
         "  -H, --highlight-changes <S>  Highlight process changes (seconds; alias: --highlight)"
     );
-    println!("      --install                Install to PATH (requires admin, will prompt UAC)");
-    println!("      --update                 Check for updates and install if available");
-    println!("  -f, --force                  Force install/update even if same version");
     println!("      --gpu-debug              Print GPU/NPU adapter diagnostics and exit");
     println!("      --cpu-debug              Print CPU / processor-group diagnostics and exit");
     println!("  -h, --help                   Print help");
@@ -381,25 +366,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if args.install {
-        if let Err(e) = installer::install_to_path(args.force) {
-            eprintln!("Installation failed: {}", e);
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
-    if args.update {
-        if let Err(e) = installer::update_from_github(args.force) {
-            eprintln!("Update failed: {}", e);
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
-    // Apply any pending update before starting (downloaded in previous session)
-    let update_just_applied = installer::apply_pending_update();
-
     // Enable Efficiency Mode by default (reduces CPU usage via EcoQoS)
     if !args.inefficient {
         enable_efficiency_mode();
@@ -426,7 +392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // restore_terminal() call below.
     enable_raw_mode()?;
 
-    let (result, bench_stats, process_count) = run_tui(&args, update_just_applied);
+    let (result, bench_stats, process_count) = run_tui(&args);
 
     // Restore terminal — the one restore point for both Ok and error returns
     restore_terminal();
@@ -452,7 +418,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// delivered even when the session ends in an error).
 fn run_tui(
     args: &Args,
-    update_just_applied: bool,
 ) -> (
     Result<(), Box<dyn std::error::Error>>,
     Option<BenchmarkStats>,
@@ -460,12 +425,7 @@ fn run_tui(
 ) {
     let mut bench_stats = None;
     let mut process_count = 0;
-    let result = run_tui_inner(
-        args,
-        update_just_applied,
-        &mut bench_stats,
-        &mut process_count,
-    );
+    let result = run_tui_inner(args, &mut bench_stats, &mut process_count);
     (result, bench_stats, process_count)
 }
 
@@ -473,7 +433,6 @@ fn run_tui(
 /// here propagates back to main(), which restores the terminal exactly once.
 fn run_tui_inner(
     args: &Args,
-    update_just_applied: bool,
     bench_stats: &mut Option<BenchmarkStats>,
     process_count: &mut usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -583,23 +542,12 @@ fn run_tui_inner(
     // Create benchmark stats if in benchmark mode
     *bench_stats = benchmark_mode.map(|_| BenchmarkStats::new());
 
-    // Spawn background update check (skip if we just applied an update, since
-    // the running binary is still the old version and would re-download)
-    let update_rx = if update_just_applied {
-        // Create a dummy channel that never sends anything
-        let (_, rx) = std::sync::mpsc::channel();
-        rx
-    } else {
-        installer::spawn_update_check()
-    };
-
     // Run the main loop
     let result = run_app(
         &mut terminal,
         &mut app,
         &config,
         bench_stats.as_mut(),
-        update_rx,
         data_rx,
         &collector,
     );
@@ -616,7 +564,6 @@ fn run_app(
     app: &mut App,
     _config: &Config,
     mut bench_stats: Option<&mut BenchmarkStats>,
-    update_rx: std::sync::mpsc::Receiver<installer::UpdateStatus>,
     data_rx: std::sync::mpsc::Receiver<data::SystemSnapshot>,
     collector: &data::DataCollector,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -674,29 +621,6 @@ fn run_app(
                 }
                 _ => {}
             }
-        }
-
-        // Check for update result from background thread
-        if !app.update_checked
-            && let Ok(status) = update_rx.try_recv()
-        {
-            app.update_checked = true;
-            match status {
-                installer::UpdateStatus::Downloaded { version, path } => {
-                    app.update_available = Some((version.clone(), path));
-                    app.status_message = Some((
-                        format!("Update v{} downloaded. Restart to apply.", version),
-                        Instant::now(),
-                    ));
-                }
-                installer::UpdateStatus::None => {
-                    app.status_message = Some((
-                        format!("v{} Up-to-date!", env!("CARGO_PKG_VERSION")),
-                        Instant::now(),
-                    ));
-                }
-            }
-            needs_redraw = true;
         }
 
         // Apply latest system data from background collector (drain to newest)
