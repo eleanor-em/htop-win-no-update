@@ -7,8 +7,5 @@ pub mod system;
 pub mod terminal;
 pub mod ui;
 
-#[cfg(windows)]
-pub mod installer;
-#[cfg(not(windows))]
-#[path = "installer_stub.rs"]
-pub mod installer;
+// Auto-update / network installer removed in this fork — the binary has no
+// network capability. (Was src/installer.rs, WinHTTP-based self-updater.)
